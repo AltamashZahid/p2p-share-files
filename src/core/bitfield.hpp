@@ -27,6 +27,8 @@ class Bitfield {
   uint32_t size() const { return size_; }
   uint32_t count() const { return count_; }
   bool complete() const { return count_ == size_; }
+  /** True if this holds at least one chunk that `other` lacks (same size). */
+  bool canGive(const Bitfield& other) const;
   std::string toBase64() const { return base64urlEncode(bytes_); }
 
  private:

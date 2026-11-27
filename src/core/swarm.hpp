@@ -2,14 +2,15 @@
 // ---------------------------------------------------------------------------
 // Swarm: the peer-to-peer engine behind `p2pshare send` and `p2pshare get`.
 //
-// Every peer in a room connects to every other peer over WebRTC (full mesh).
-// Transfers are pull-based, like BitTorrent:
+// Partial mesh, like BitTorrent: each peer keeps a handful of direct WebRTC
+// links (about 8) to random peers in the room, so the number of links per peer
+// stays constant no matter how big the room gets. Transfers are pull-based:
 //   1. The sender publishes a manifest: file metadata + SHA-256 of each chunk.
 //   2. Every peer keeps a bitfield of the chunks it has verified and tells the
 //      others about new ones ("have").
-//   3. A downloader requests missing chunks from every connected peer that has
-//      them, so a third peer downloads different parts from the sender and
-//      from the second peer simultaneously.
+//   3. A downloader requests missing chunks from every neighbour that has them,
+//      rarest first (see picker.hpp), so chunks spread evenly and the swarm can
+//      finish even if the sender leaves early.
 //   4. Each chunk is decrypted, checked against the manifest hash, written to
 //      disk at its offset, and immediately offered to the rest of the swarm.
 //
@@ -32,6 +33,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <random>
 #include <set>
 #include <string>
 #include <vector>
@@ -54,6 +56,10 @@ struct SwarmOptions {
   std::string peerId;  // this process's id in the room
   Key key;             // AES-256-GCM key from the link fragment
   std::vector<std::string> iceServers{"stun:stun.l.google.com:19302"};
+  // Partial mesh: actively keep this many direct links, and accept incoming
+  // ones up to maxNeighbours (beyond that, offers get a "busy" reply).
+  size_t targetNeighbours = 8;
+  size_t maxNeighbours = 12;
   // Host only
   std::filesystem::path sourcePath;
   std::optional<Manifest> manifest;
@@ -68,7 +74,7 @@ std::string guestPeerId(const std::filesystem::path& outputDir, const std::strin
 struct PeerSnapshot {
   std::string id;
   bool isHost = false;
-  std::string state;  // connected | connecting | reconnecting | left | banned | bad-key
+  std::string state;  // connected | connecting | idle (known, not linked) | left | banned | bad-key
   double progress = 0;
   uint64_t downloaded = 0;  // bytes we received from this peer
   uint64_t uploaded = 0;    // bytes we sent to this peer
@@ -85,6 +91,7 @@ struct SwarmSnapshot {
   double downloadRate = 0;
   double uploadRate = 0;
   uint64_t uploadedTotal = 0;
+  uint32_t connectedPeers = 0;  // open direct links (the neighbours)
   std::optional<std::filesystem::path> savedTo;
   std::vector<PeerSnapshot> peers;
 };
@@ -129,8 +136,14 @@ class Swarm {
   void onSignal(const std::string& from, const nlohmann::json& data);
   void sendSignal(const std::string& to, const nlohmann::json& data);
 
+  // partial mesh
+  void mergePeers(const nlohmann::json& ids);
+  void maintainNeighbours();
+  void requestPeers();
+  void rotateUselessLinks(Clock::time_point now);
+  size_t linkCount() const;
+
   // links
-  void ensureLink(const std::string& remoteId);
   std::shared_ptr<Link> createLink(const std::string& remoteId, bool initiator);
   void watchChannel(const std::string& remoteId, uint64_t linkId, const std::shared_ptr<rtc::DataChannel>& channel);
   std::shared_ptr<Link> currentLink(const std::string& remoteId, uint64_t linkId);
@@ -157,6 +170,10 @@ class Swarm {
 
   // transfer
   void schedule();
+  void schedulePeer(Peer& peer, const std::shared_ptr<Link>& link);
+  bool inEndgame() const;
+  void countAvailability(const Bitfield& field, int delta);
+  void forgetPeerHave(Peer& peer);
   void releaseRequests(const std::string& peerId);
   void onChunk(const std::shared_ptr<Link>& link, Peer& peer, uint32_t index, const Bytes& data);
   void finish();
@@ -182,11 +199,13 @@ class Swarm {
   Clock::time_point startedAt_{};
   bool stopped_ = false;
 
-  std::set<std::string> members_;  // peer ids the signaling server says are in the room
+  std::set<std::string> members_;  // peers we know are in the room (server samples, signals), minus leavers
   std::map<std::string, std::shared_ptr<Link>> links_;
   std::map<std::string, Peer> peers_;
   std::string hostPeerId_;
   uint64_t nextLinkId_ = 0;
+  Clock::time_point lastPeerRequest_{};
+  std::mt19937 rng_;
 
   std::optional<FileMeta> meta_;
   std::vector<std::string> hashes_;  // SHA-256 (hex) of every chunk
@@ -204,6 +223,8 @@ class Swarm {
 
   std::map<uint32_t, std::pair<std::string, Clock::time_point>> inflight_;  // chunk -> (peer, requested at)
   uint32_t cursor_ = 0;  // every chunk below this index is verified
+  std::vector<uint16_t> availability_;  // per chunk: how many linked neighbours have it
+  uint64_t pickSeed_ = 0;               // this run's random tie-break order for rarest-first
   std::vector<uint32_t> pendingHaves_;
   RateMeter downloadMeter_;
   RateMeter uploadMeter_;

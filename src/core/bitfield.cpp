@@ -26,6 +26,14 @@ bool Bitfield::has(uint32_t index) const {
   return index < size_ && (bytes_[index >> 3] & (1u << (index & 7))) != 0;
 }
 
+bool Bitfield::canGive(const Bitfield& other) const {
+  if (other.size_ != size_) return false;
+  for (size_t i = 0; i < bytes_.size(); ++i) {
+    if (bytes_[i] & ~other.bytes_[i]) return true;
+  }
+  return false;
+}
+
 bool Bitfield::set(uint32_t index) {
   if (index >= size_ || has(index)) return false;
   bytes_[index >> 3] |= static_cast<uint8_t>(1u << (index & 7));

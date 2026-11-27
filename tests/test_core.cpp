@@ -13,6 +13,7 @@
 #include "core/crypto.hpp"
 #include "core/link.hpp"
 #include "core/manifest.hpp"
+#include "core/picker.hpp"
 #include "core/protocol.hpp"
 
 using namespace p2p;
@@ -168,6 +169,61 @@ void testManifest() {
   EXPECT(chunkCountFor(0, kChunkSize) == 1);  // empty files still have one (empty) chunk
 }
 
+void testRarestFirst() {
+  Bitfield mine(6), theirs = Bitfield::full(6);
+  mine.set(0);  // we already have chunk 0
+  const std::vector<uint16_t> availability = {1, 3, 1, 2, 5, 1};
+  auto none = [](uint32_t) { return false; };
+  // Rarest chunks we lack: 2 and 5 (seen on 1 neighbour), then 3 (2 neighbours).
+  auto picked = pickRarest(mine, theirs, availability, none, 3, 42);
+  EXPECT(picked.size() == 3 && picked[2] == 3);
+  EXPECT((picked[0] == 2 && picked[1] == 5) || (picked[0] == 5 && picked[1] == 2));
+  // Chunks already requested elsewhere are skipped.
+  picked = pickRarest(mine, theirs, availability, [](uint32_t i) { return i == 2 || i == 5; }, 1, 42);
+  EXPECT(picked.size() == 1 && picked[0] == 3);
+  // Only chunks the peer actually has.
+  Bitfield partial(6);
+  partial.set(4);
+  picked = pickRarest(mine, partial, availability, none, 3, 42);
+  EXPECT(picked.size() == 1 && picked[0] == 4);
+}
+
+void testTieBreakSpreadsPeers() {
+  // At the start every chunk is equally rare (only the sender has it).
+  // Different peers (seeds) must pick different chunks, not all chunk 0..9.
+  Bitfield mine(200), theirs = Bitfield::full(200);
+  const std::vector<uint16_t> availability(200, 1);
+  auto none = [](uint32_t) { return false; };
+  const auto a = pickRarest(mine, theirs, availability, none, 10, 1);
+  const auto b = pickRarest(mine, theirs, availability, none, 10, 2);
+  EXPECT(a.size() == 10 && b.size() == 10 && a != b);
+  bool sequential = true;
+  for (uint32_t i = 0; i < 10; ++i) sequential = sequential && a[i] == i;
+  EXPECT(!sequential);
+  EXPECT(pickRarest(mine, theirs, availability, none, 10, 1) == a);  // deterministic per seed
+}
+
+void testEndgame() {
+  Bitfield mine = Bitfield::full(8), theirs = Bitfield::full(8);
+  Bitfield fresh(8);
+  for (uint32_t i = 0; i < 8; ++i) fresh.set(i);
+  Bitfield missingTwo(8);
+  for (uint32_t i = 0; i < 6; ++i) missingTwo.set(i);  // we lack 6 and 7
+  // Chunk 6 was already asked from this peer: only 7 is re-requested.
+  const auto picked = pickEndgame(missingTwo, theirs, [](uint32_t i) { return i == 6; }, 4, 7);
+  EXPECT(picked.size() == 1 && picked[0] == 7);
+  EXPECT(pickEndgame(mine, theirs, [](uint32_t) { return false; }, 4, 7).empty());  // nothing missing
+}
+
+void testCanGive() {
+  Bitfield a(10), b(10);
+  a.set(3);
+  EXPECT(a.canGive(b) && !b.canGive(a));
+  b.set(3);
+  EXPECT(!a.canGive(b) && !b.canGive(a));  // same chunks: useless to each other
+  EXPECT(Bitfield::full(10).canGive(a) && !a.canGive(Bitfield::full(10)));
+}
+
 void testSanitize() {
   EXPECT(sanitizeFileName("report.pdf") == "report.pdf");
   EXPECT(sanitizeFileName("../../etc/passwd") == "passwd");
@@ -185,6 +241,8 @@ int main() {
       {"bitfield", testBitfield},      {"frames", testFrames},
       {"share links", testLinks},      {"manifest", testManifest},
       {"file name sanitizing", testSanitize},
+      {"rarest-first", testRarestFirst},   {"tie-break spreads peers", testTieBreakSpreadsPeers},
+      {"end-game", testEndgame},           {"bitfield canGive", testCanGive},
   };
   for (const auto& [name, test] : tests) {
     const int before = failures;

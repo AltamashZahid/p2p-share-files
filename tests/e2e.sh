@@ -92,9 +92,56 @@ wait_gone "$GET_PID"
 same_file outC/test.bin && [ "$LATER" -gt "$AT" ] &&
   pass "signaling server killed at $AT%: reached $LATER% without it, then finished" || fail "signaling outage"
 
+# Helpers for the swarm tests
+max_peers() { cat "$@" 2>/dev/null | tr '\r' '\n' | grep -oE '\| [0-9]+ peers' | grep -oE '[0-9]+' | sort -n | tail -1; }
+sent_bytes() {  # last "sent X UNIT" on the sender's status line, in bytes
+  tr '\r' '\n' < sender.log | grep -oE 'sent [0-9.]+ [KMGT]?B' | tail -1 |
+    awk '{u = $3; m = 1; if (u == "KB") m = 1024; if (u == "MB") m = 1048576; if (u == "GB") m = 1073741824; printf "%d", $2 * m}'
+}
+complete() { grep -q "Download complete" "$1" 2>/dev/null; }
+
+# 6. Partial mesh: 13 peers, each told to keep 3 links (accepting at most 5)
+fresh; rm -f sender.log; start_server mesh2
+head -c $((30 * 1024 * 1024 + 99)) /dev/urandom > test.bin; EXPECTED=$(sha256sum test.bin | cut -c1-64)
+start_sender --neighbours 3; wait_link
+GUESTS=""
+for n in $(seq 1 12); do
+  "$P2P" get "$LINK" --out "big$n" --neighbours 3 --exit-when-done > "big$n.log" 2>&1 &
+  G=$(pid_of $!); PIDS="$PIDS $G"; GUESTS="$GUESTS $G"; sleep 0.3
+done
+for g in $GUESTS; do wait_gone "$g"; done
+OK=0; for n in $(seq 1 12); do same_file "big$n/test.bin" && OK=$((OK + 1)); done
+MAXLINKS=$(max_peers sender.log big*.log)
+RELAYED=$(cat big*.log | tr '\r' '\n' | grep '^\[complete\]' | grep -c 'from [0-9a-f]\{6\}\|, [0-9a-f]\{6\}')
+[ "$OK" -eq 12 ] && [ "${MAXLINKS:-99}" -le 5 ] &&
+  pass "partial mesh: 12/12 receivers byte-identical in a 13-peer swarm; max links per peer $MAXLINKS (limit 5); $RELAYED received from other receivers" ||
+  fail "partial mesh ($OK/12 complete, max links $MAXLINKS)"
+
+# 7. Rarest-first: the sender leaves after uploading 1.5x the file; the swarm must still finish
+fresh; rm -f sender.log; start_server rare
+head -c $((100 * 1024 * 1024 + 7)) /dev/urandom > test.bin; EXPECTED=$(sha256sum test.bin | cut -c1-64)
+SIZE=$(stat -c %s test.bin)
+start_sender; wait_link
+GUESTS=""
+for n in 1 2 3 4; do  # no --exit-when-done: finished peers keep seeding to the others
+  "$P2P" get "$LINK" --out "rare$n" > "rare$n.log" 2>&1 &
+  G=$(pid_of $!); PIDS="$PIDS $G"; GUESTS="$GUESTS $G"
+done
+for _ in $(seq 1 1200); do s=$(sent_bytes); [ -n "$s" ] && [ "$s" -ge $((SIZE * 3 / 2)) ] && break; sleep 0.1; done
+SENT=$(sent_bytes); kill_hard "$SENDER_PID"
+for _ in $(seq 1 600); do
+  done_count=0; for n in 1 2 3 4; do complete "rare$n.log" && done_count=$((done_count + 1)); done
+  [ "$done_count" -eq 4 ] && break; sleep 0.5
+done
+OK=0; for n in 1 2 3 4; do same_file "rare$n/test.bin" && OK=$((OK + 1)); done
+[ "$OK" -eq 4 ] &&
+  pass "rarest-first: sender killed after sending $((SENT * 100 / SIZE))% of the file; 4/4 receivers still finished from each other" ||
+  fail "rarest-first ($OK/4 finished after the sender left at $((SENT * 100 / SIZE))%)"
+
 stop_all
-sleep 2  # Windows releases file handles of killed processes asynchronously
-rm -rf "$WORK"/test.bin "$WORK"/out*
+for _ in 1 2 3 4 5; do  # Windows releases file handles of killed processes asynchronously
+  sleep 2; rm -rf "$WORK"/test.bin "$WORK"/out* "$WORK"/big* "$WORK"/rare* 2>/dev/null && break
+done
 echo
 echo "$PASSED passed, $FAILED failed"
 [ "$FAILED" -eq 0 ]

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 
+#include "core/picker.hpp"
 #include "core/protocol.hpp"
 #include "core/resume.hpp"
 
@@ -27,6 +28,13 @@ constexpr auto kRetryBase = 1000ms;
 constexpr auto kRetryMax = 10000ms;
 constexpr size_t kMaxMessageSize = 256 * 1024;
 constexpr auto kPersistInterval = 1s;
+// Partial mesh
+constexpr auto kPeerRequestInterval = 5s;  // ask the server for more peers at most this often
+constexpr auto kBusyRetry = 30s;           // a peer that said "busy" (full) is left alone this long
+constexpr auto kRotateMinAge = 20s;        // links younger than this are never rotated out
+constexpr auto kUselessTimeout = 15s;      // drop a link after it's been useless this long...
+constexpr auto kUselessRetry = 120s;       // ...and don't reconnect to that peer for a while
+constexpr uint32_t kEndgameMaxMissing = 64;  // end-game only for the last few chunks
 
 bool isValidPeerIdText(const std::string& text) {
   return text.size() >= 4 && text.size() <= 64 &&
@@ -77,6 +85,7 @@ struct Swarm::Link {
   std::vector<rtc::Candidate> pendingCandidates;  // ICE that arrived before the SDP
   std::string remoteNonce;
   Clock::time_point createdAt = Clock::now();
+  Clock::time_point openedAt{};
   Clock::time_point lastActivity = Clock::now();  // last frame received
   std::optional<Clock::time_point> disconnectedAt;
 };
@@ -86,6 +95,7 @@ struct Swarm::Peer {
   bool isHost = false;
   std::string state = "connecting";
   std::optional<Bitfield> have;                                        // their chunks, once we know the file
+  bool counted = false;                                                // `have` is included in availability_
   std::optional<std::pair<std::string, std::string>> pendingBitfield;  // (fileId, have) received too early
   std::vector<uint32_t> earlyHaves;                                    // "have"s received too early
   bool hasMeta = false;                                                // do they already know the file?
@@ -96,10 +106,16 @@ struct Swarm::Peer {
   int corrupt = 0;
   int retries = 0;
   Clock::time_point retryAt{};
+  Clock::time_point uselessSince{};  // when the link stopped being useful to either side
 };
 
 Swarm::Swarm(EventLoop& loop, SwarmOptions options)
-    : loop_(loop), options_(std::move(options)), nonce_(randomId(4)) {}
+    : loop_(loop), options_(std::move(options)), nonce_(randomId(4)) {
+  uint8_t seed[8];
+  randomBytes(seed, sizeof seed);
+  for (uint8_t byte : seed) pickSeed_ = (pickSeed_ << 8) | byte;
+  rng_.seed(static_cast<std::mt19937::result_type>(pickSeed_));
+}
 
 Swarm::~Swarm() { shutdown(); }
 
@@ -112,6 +128,7 @@ void Swarm::start() {
     hashes_ = options_.manifest->hashes;
     source_ = std::make_unique<FileReader>(options_.sourcePath, *meta_);
     have_ = Bitfield::full(meta_->totalChunks);
+    availability_.assign(meta_->totalChunks, 0);
     hostPeerId_ = options_.peerId;
     ready_ = true;
     completed_ = true;
@@ -181,11 +198,9 @@ void Swarm::registerInRoom() {
     registered_ = true;
     everRegistered_ = true;
     hostPeerId_ = response->value("hostPeerId", hostPeerId_);
-    members_.clear();
-    for (const auto& id : response->value("peers", json::array())) {
-      if (id.is_string()) members_.insert(id.get<std::string>());
-    }
-    for (const auto& id : std::vector<std::string>(members_.begin(), members_.end())) ensureLink(id);
+    // The server returns a random sample of the room, not the whole room.
+    mergePeers(response->value("peers", json::array()));
+    maintainNeighbours();
   });
 }
 
@@ -199,20 +214,27 @@ void Swarm::onSignalingMessage(const json& message) {
     members_.erase(peerId);
   } else if (type == "signal") {
     const std::string from = stringOrEmpty(message, "from");
-    if (!from.empty() && message.contains("data")) onSignal(from, message["data"]);
+    if (from.empty() || !message.contains("data")) return;
+    members_.insert(from);  // anyone signaling us is in the room
+    onSignal(from, message["data"]);
   }
 }
 
+/**
+ * The server only sends this about peers we were linked to before. Same nonce:
+ * it merely reconnected to the server, so our direct link is fine. New nonce:
+ * it restarted, so reconnect to it right away.
+ */
 void Swarm::onPeerJoined(const std::string& peerId, const std::string& nonce) {
   const auto it = links_.find(peerId);
-  // Same run re-registering after a signaling blip: our direct link is fine.
   if (it != links_.end() && it->second->open && it->second->remoteNonce == nonce) return;
-  // Otherwise it's a new run (e.g. a restart): start over with a fresh link.
-  if (it != links_.end()) dropLink(peerId);
+  const bool wasLinked = it != links_.end();
+  if (wasLinked) dropLink(peerId);
   Peer& peer = peerState(peerId);
+  if (peer.state == "banned" || peer.state == "bad-key") return;
   peer.retries = 0;
   peer.retryAt = {};
-  ensureLink(peerId);
+  if (wasLinked || linkCount() < options_.targetNeighbours) createLink(peerId, true);
 }
 
 void Swarm::sendSignal(const std::string& to, const json& data) {
@@ -226,7 +248,25 @@ void Swarm::onSignal(const std::string& from, const json& data) {
   std::shared_ptr<Link> link;
   if (kind == "description" && data.contains("description") &&
       stringOrEmpty(data["description"], "type") == "offer") {
+    const auto existing = links_.find(from);
+    if (existing != links_.end()) {
+      // Both sides offered at the same moment ("glare"): the lower id's offer wins.
+      const auto& current = existing->second;
+      if (current->initiator && !current->open && options_.peerId < from) return;
+    } else if (linkCount() >= options_.maxNeighbours) {
+      sendSignal(from, {{"kind", "busy"}});  // full: they'll pick another neighbour
+      return;
+    }
+    const Peer& peer = peerState(from);
+    if (peer.state == "banned" || peer.state == "bad-key") return;
     link = createLink(from, false);  // an offer always (re)starts the connection
+  } else if (kind == "busy") {
+    const auto it = links_.find(from);
+    if (it != links_.end() && it->second->initiator && !it->second->open) {
+      dropLink(from);
+      peerState(from).retryAt = Clock::now() + kBusyRetry;
+    }
+    return;
   } else {
     const auto it = links_.find(from);
     if (it == links_.end() || it->second->closed) return;
@@ -277,18 +317,101 @@ Swarm::Peer& Swarm::peerState(const std::string& peerId) {
   return it->second;
 }
 
-/** Make sure we have (or are getting) a direct connection to `remoteId`. */
-void Swarm::ensureLink(const std::string& remoteId) {
-  if (stopped_ || remoteId == options_.peerId || !members_.count(remoteId)) return;
-  const auto it = links_.find(remoteId);
-  if (it != links_.end() && !it->second->closed) return;
-  Peer& peer = peerState(remoteId);
-  if (peer.state == "banned" || peer.state == "bad-key") return;
-  if (Clock::now() < peer.retryAt) return;  // backing off after a failure
+// -------------------------------------------------------------- partial mesh
 
-  // The lower peer id makes the offer; the other side waits for it. This way
-  // two peers never send each other offers at the same time.
-  if (options_.peerId < remoteId) createLink(remoteId, true);
+void Swarm::mergePeers(const json& ids) {
+  if (!ids.is_array()) return;
+  for (const auto& id : ids) {
+    if (id.is_string() && id.get<std::string>() != options_.peerId && isValidPeerIdText(id.get<std::string>())) {
+      members_.insert(id.get<std::string>());
+    }
+  }
+}
+
+size_t Swarm::linkCount() const { return links_.size(); }
+
+/**
+ * Keep about `targetNeighbours` direct links: connect to random known peers
+ * until we have enough, and ask the server for more peers if we run out.
+ * Links per peer stay constant however big the room is.
+ */
+void Swarm::maintainNeighbours() {
+  if (stopped_ || !registered_) return;
+  // A receiver that has finished doesn't go looking for neighbours (it would
+  // only find other finished peers and churn); peers that still need chunks
+  // connect to it, and it keeps serving them.
+  if (options_.role == Role::Guest && completed_) return;
+  const size_t current = linkCount();
+  if (current >= options_.targetNeighbours) return;
+
+  const auto now = Clock::now();
+  std::vector<std::string> candidates;
+  for (const auto& id : members_) {
+    if (id == options_.peerId || links_.count(id)) continue;
+    const auto it = peers_.find(id);
+    if (it != peers_.end()) {
+      const Peer& peer = it->second;
+      if (peer.state == "banned" || peer.state == "bad-key" || now < peer.retryAt) continue;
+    }
+    candidates.push_back(id);
+  }
+  std::shuffle(candidates.begin(), candidates.end(), rng_);
+
+  const size_t wanted = options_.targetNeighbours - current;
+  for (size_t i = 0; i < candidates.size() && i < wanted; ++i) createLink(candidates[i], true);
+  if (candidates.size() < wanted && now - lastPeerRequest_ > kPeerRequestInterval) requestPeers();
+}
+
+/** Ask the signaling server for another random sample of the room. */
+void Swarm::requestPeers() {
+  lastPeerRequest_ = Clock::now();
+  signaling_->request({{"type", "get-peers"}}, [this](std::optional<json> response) {
+    if (stopped_ || !response || !response->value("ok", false)) return;
+    mergePeers(response->value("peers", json::array()));
+    maintainNeighbours();
+  });
+}
+
+/**
+ * A link is useful while either side has a chunk the other lacks. Links that
+ * stay useless are dropped so the slot can go to a peer that helps (two
+ * finished peers never need each other).
+ */
+void Swarm::rotateUselessLinks(Clock::time_point now) {
+  if (!ready_) return;
+  bool otherCandidates = false;
+  for (const auto& id : members_) {
+    if (links_.count(id)) continue;
+    const auto it = peers_.find(id);
+    if (it == peers_.end() || now >= it->second.retryAt) {
+      otherCandidates = true;
+      break;
+    }
+  }
+
+  std::vector<std::string> useless;
+  for (const auto& [id, link] : links_) {
+    if (!link->open || now - link->openedAt < kRotateMinAge) continue;
+    Peer& peer = peerState(id);
+    if (!peer.have) continue;
+    if (peer.have->canGive(*have_) || have_->canGive(*peer.have)) {
+      peer.uselessSince = {};
+      continue;
+    }
+    if (peer.uselessSince == Clock::time_point{}) {
+      peer.uselessSince = now;
+      continue;
+    }
+    const bool bothFinished = have_->complete() && peer.have->complete();
+    if (now - peer.uselessSince >= kUselessTimeout && (bothFinished || otherCandidates)) useless.push_back(id);
+  }
+  for (const auto& id : useless) {
+    dropLink(id);
+    Peer& peer = peerState(id);
+    peer.state = "disconnected";
+    peer.uselessSince = {};
+    peer.retryAt = now + kUselessRetry;
+  }
 }
 
 std::shared_ptr<Swarm::Link> Swarm::createLink(const std::string& remoteId, bool initiator) {
@@ -307,7 +430,7 @@ std::shared_ptr<Swarm::Link> Swarm::createLink(const std::string& remoteId, bool
 
   Peer& peer = peerState(remoteId);
   peer.state = "connecting";
-  peer.have.reset();
+  forgetPeerHave(peer);
   peer.pendingBitfield.reset();
   peer.earlyHaves.clear();
   peer.hasMeta = false;
@@ -395,8 +518,10 @@ std::shared_ptr<Swarm::Link> Swarm::adoptChannel(const std::string& remoteId, ui
 
 void Swarm::onLinkOpen(const std::shared_ptr<Link>& link) {
   link->open = true;
+  link->openedAt = Clock::now();
   Peer& peer = peerState(link->remoteId);
   peer.state = "connected";
+  peer.uselessSince = {};
   peer.retries = 0;
   peer.retryAt = {};
   sendControl(link, {{"t", "hello"},
@@ -448,6 +573,7 @@ void Swarm::failLink(const std::shared_ptr<Link>& link, const std::string& /*rea
     ++peer.retries;
   }
   releaseRequests(link->remoteId);
+  forgetPeerHave(peer);
   if (wasOpen) event("Lost connection to peer " + link->remoteId.substr(0, 6));
   schedule();
 }
@@ -461,6 +587,8 @@ void Swarm::dropLink(const std::string& remoteId) {
     closeLink(*link);
   }
   releaseRequests(remoteId);
+  const auto peer = peers_.find(remoteId);
+  if (peer != peers_.end()) forgetPeerHave(peer->second);
 }
 
 bool Swarm::sendControl(const std::shared_ptr<Link>& link, const json& message) {
@@ -513,7 +641,7 @@ void Swarm::onControl(const std::shared_ptr<Link>& link, Peer& peer, const json&
     peer.hasMeta = !fileId.empty();
     acceptBitfield(peer, fileId, stringOrEmpty(message, "have"));
     if (ready_ && !peer.hasMeta) sendMetadata(link, peer);
-    schedule();
+    schedulePeer(peer, link);
   } else if (type == "meta") {
     onMeta(message);
   } else if (type == "manifest") {
@@ -521,14 +649,15 @@ void Swarm::onControl(const std::shared_ptr<Link>& link, Peer& peer, const json&
   } else if (type == "bitfield") {
     peer.hasMeta = true;
     acceptBitfield(peer, stringOrEmpty(message, "fileId"), stringOrEmpty(message, "have"));
-    schedule();
+    schedulePeer(peer, link);
   } else if (type == "have") {
     for (const auto& index : message.value("indices", json::array())) {
       if (!index.is_number_unsigned()) continue;
-      if (peer.have) peer.have->set(index.get<uint32_t>());
-      else peer.earlyHaves.push_back(index.get<uint32_t>());
+      const uint32_t i = index.get<uint32_t>();
+      if (!peer.have) peer.earlyHaves.push_back(i);
+      else if (peer.have->set(i) && peer.counted) ++availability_[i];
     }
-    schedule();
+    schedulePeer(peer, link);
   } else if (type == "request") {
     enqueueUploads(peer, message.value("indices", json::array()));
   }
@@ -539,15 +668,34 @@ void Swarm::acceptBitfield(Peer& peer, const std::string& fileId, const std::str
     if (!fileId.empty() && !have.empty()) peer.pendingBitfield = std::make_pair(fileId, have);
     return;
   }
+  Bitfield field(meta_->totalChunks);
   if (!fileId.empty() && !have.empty() && fileId == meta_->fileId) {
     try {
-      peer.have = Bitfield::fromBase64(meta_->totalChunks, have);
-      return;
+      field = Bitfield::fromBase64(meta_->totalChunks, have);
     } catch (const std::exception&) {
       // malformed: treat as empty
     }
   }
-  peer.have = Bitfield(meta_->totalChunks);
+  forgetPeerHave(peer);
+  peer.have = std::move(field);
+  countAvailability(*peer.have, +1);
+  peer.counted = true;
+}
+
+/** Add (delta = +1) or remove (-1) a neighbour's chunks from the availability counts. */
+void Swarm::countAvailability(const Bitfield& field, int delta) {
+  if (availability_.size() != field.size()) return;
+  for (uint32_t i = 0; i < field.size(); ++i) {
+    if (!field.has(i)) continue;
+    const int value = availability_[i] + delta;
+    availability_[i] = static_cast<uint16_t>(value < 0 ? 0 : value);
+  }
+}
+
+void Swarm::forgetPeerHave(Peer& peer) {
+  if (peer.counted && peer.have) countAvailability(*peer.have, -1);
+  peer.counted = false;
+  peer.have.reset();
 }
 
 void Swarm::sendMetadata(const std::shared_ptr<Link>& link, Peer& peer) {
@@ -646,12 +794,16 @@ void Swarm::prepareStorage() {
 void Swarm::onReady() {
   ready_ = true;
   preparing_ = false;
+  availability_.assign(meta_->totalChunks, 0);
 
-  for (auto& [id, peer] : peers_) {
+  for (const auto& [id, link] : links_) {
+    Peer& peer = peerState(id);
     const auto pending = peer.pendingBitfield;
     peer.pendingBitfield.reset();
     acceptBitfield(peer, pending ? pending->first : "", pending ? pending->second : "");
-    for (uint32_t index : peer.earlyHaves) peer.have->set(index);
+    for (uint32_t index : peer.earlyHaves) {
+      if (peer.have->set(index) && peer.counted) ++availability_[index];
+    }
     peer.earlyHaves.clear();
   }
 
@@ -673,31 +825,49 @@ void Swarm::onReady() {
 
 // ----------------------------------------------------------------- download
 
-/** Ask connected peers for chunks we still need, spreading requests out. */
+/** Top up requests to every neighbour. */
 void Swarm::schedule() {
   if (!ready_ || completed_ || stopped_) return;
-  const uint32_t total = meta_->totalChunks;
-  while (cursor_ < total && have_->has(cursor_)) ++cursor_;
-
-  for (auto& [id, peer] : peers_) {
-    const auto linkIt = links_.find(id);
-    if (linkIt == links_.end() || !linkIt->second->open || !peer.have || peer.have->count() == 0) continue;
-    if (peer.inflight.size() >= kRequestWindow) continue;
-    const size_t room = kRequestWindow - peer.inflight.size();
-
-    std::vector<uint32_t> picked;
-    for (uint32_t i = cursor_; i < total && picked.size() < room; ++i) {
-      if (!have_->has(i) && !inflight_.count(i) && peer.have->has(i)) picked.push_back(i);
-    }
-    if (picked.empty()) continue;
-
-    const auto now = Clock::now();
-    for (uint32_t index : picked) {
-      inflight_[index] = {id, now};
-      peer.inflight.insert(index);
-    }
-    sendControl(linkIt->second, {{"t", "request"}, {"indices", picked}});
+  while (cursor_ < meta_->totalChunks && have_->has(cursor_)) ++cursor_;
+  for (const auto& [id, link] : links_) {
+    if (link->open) schedulePeer(peerState(id), link);
   }
+}
+
+/**
+ * Request chunks from one neighbour: rarest first, with this run's own random
+ * order among equally rare chunks; in end-game, re-request the last few.
+ */
+void Swarm::schedulePeer(Peer& peer, const std::shared_ptr<Link>& link) {
+  if (!ready_ || completed_ || stopped_ || !link->open || !peer.have || peer.have->count() == 0) return;
+  if (peer.inflight.size() >= kRequestWindow) return;
+  const size_t room = kRequestWindow - peer.inflight.size();
+
+  std::vector<uint32_t> picked = pickRarest(
+      *have_, *peer.have, availability_, [this](uint32_t i) { return inflight_.count(i) > 0; }, room, pickSeed_);
+  if (picked.empty() && inEndgame()) {
+    picked = pickEndgame(
+        *have_, *peer.have, [&peer](uint32_t i) { return peer.inflight.count(i) > 0; }, room,
+        pickSeed_ ^ std::hash<std::string>{}(peer.id));
+  }
+  if (picked.empty()) return;
+
+  const auto now = Clock::now();
+  for (uint32_t index : picked) {
+    inflight_.emplace(index, std::make_pair(peer.id, now));  // end-game duplicates keep the first owner
+    peer.inflight.insert(index);
+  }
+  sendControl(link, {{"t", "request"}, {"indices", picked}});
+}
+
+/** End-game: only a few chunks are missing and every one of them is already requested. */
+bool Swarm::inEndgame() const {
+  const uint32_t missing = meta_->totalChunks - have_->count();
+  if (missing == 0 || missing > kEndgameMaxMissing) return false;
+  for (uint32_t i = cursor_; i < meta_->totalChunks; ++i) {
+    if (!have_->has(i) && !inflight_.count(i)) return false;
+  }
+  return true;
 }
 
 /** Forget requests sent to a peer so another peer can serve them. */
@@ -739,9 +909,15 @@ void Swarm::onChunk(const std::shared_ptr<Link>& link, Peer& peer, uint32_t inde
   peer.downloaded += data.size();
   downloadMeter_.add(data.size());
   pendingHaves_.push_back(index);
+  // Nobody needs to send this chunk any more (end-game duplicates included).
+  inflight_.erase(index);
+  for (const auto& [id, other] : links_) {
+    const auto it = peers_.find(id);
+    if (it != peers_.end()) it->second.inflight.erase(index);
+  }
 
   if (have_->complete()) finish();
-  else if (peer.inflight.size() <= kRequestWindow / 2) schedule();
+  else if (peer.inflight.size() <= kRequestWindow / 2) schedulePeer(peer, link);
 }
 
 void Swarm::finish() {
@@ -835,8 +1011,8 @@ void Swarm::scheduleTick() {
 void Swarm::tick() {
   const auto now = Clock::now();
 
-  // Reconnect to anyone in the room we have no working link to.
-  for (const auto& id : std::vector<std::string>(members_.begin(), members_.end())) ensureLink(id);
+  // Keep about targetNeighbours links (reconnecting or replacing lost ones).
+  maintainNeighbours();
 
   // Links that never opened, or stayed "disconnected" too long, have failed.
   // A crashed peer sends no goodbye over UDP, but the signaling server notices
@@ -851,6 +1027,7 @@ void Swarm::tick() {
     }
   }
   for (const auto& link : stale) failLink(link, "timeout");
+  rotateUselessLinks(now);
 
   if (ready_ && !completed_) {
     for (auto it = inflight_.begin(); it != inflight_.end();) {
@@ -905,18 +1082,17 @@ SwarmSnapshot Swarm::snapshot() {
   int openPeers = 0;
   for (const auto& [id, peer] : peers_) {
     const auto link = links_.find(id);
-    const bool open = link != links_.end() && link->second->open;
-    std::string state = peer.state;
-    if (!open && state != "banned" && state != "bad-key") {
-      if (!members_.count(id)) state = "left";
-      else if (state != "connecting" || peer.retries > 0) state = "reconnecting";
-    }
+    std::string state;
+    if (link != links_.end()) state = link->second->open ? "connected" : "connecting";
+    else if (peer.state == "banned" || peer.state == "bad-key") state = peer.state;
+    else state = members_.count(id) ? "idle" : "left";
     if (state == "connected") ++openPeers;
     snap.peers.push_back({id, peer.isHost, state,
                           peer.have && snap.totalChunks ? double(peer.have->count()) / snap.totalChunks : 0.0,
                           peer.downloaded, peer.uploaded});
   }
 
+  snap.connectedPeers = static_cast<uint32_t>(openPeers);
   const bool signalingDown = signaling_ && !signaling_->connected() && Clock::now() - startedAt_ > 3s;
   const std::string signalNote = signalingDown ? " (signaling server unreachable, retrying)" : "";
   if (!fatalError_.empty()) {

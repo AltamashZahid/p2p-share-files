@@ -10,6 +10,7 @@
 
 #include <rtc/rtc.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <csignal>
@@ -70,7 +71,8 @@ void printEvent(const std::string& message) {
 std::string statusLine(const SwarmSnapshot& snap, Role role) {
   std::string line = "[" + snap.status + "] ";
   if (role == Role::Host) {
-    line += "up " + formatBytes(snap.uploadRate) + "/s | sent " + formatBytes(double(snap.uploadedTotal));
+    line += "up " + formatBytes(snap.uploadRate) + "/s | sent " + formatBytes(double(snap.uploadedTotal)) + " | " +
+            std::to_string(snap.connectedPeers) + " peers";
     int shown = 0;
     for (const auto& peer : snap.peers) {
       if (peer.state != "connected" || shown++ == 4) continue;
@@ -87,7 +89,8 @@ std::string statusLine(const SwarmSnapshot& snap, Role role) {
   line += std::string(percent) + " " + formatBytes(double(snap.bytesVerified)) + "/" +
           formatBytes(double(snap.file->size)) + " | down " + formatBytes(snap.downloadRate) + "/s";
   if (snap.uploadRate > 0) line += " up " + formatBytes(snap.uploadRate) + "/s";
-  line += " | " + std::to_string(snap.verifiedChunks) + "/" + std::to_string(snap.totalChunks) + " chunks";
+  line += " | " + std::to_string(snap.verifiedChunks) + "/" + std::to_string(snap.totalChunks) + " chunks | " +
+          std::to_string(snap.connectedPeers) + " peers";
   int shown = 0;
   for (const auto& peer : snap.peers) {
     if (peer.downloaded == 0 || shown++ == 3) continue;
@@ -100,14 +103,22 @@ std::string statusLine(const SwarmSnapshot& snap, Role role) {
 int usage() {
   std::cout << "p2pshare - encrypted peer-to-peer file sharing\n\n"
                "Usage:\n"
-               "  p2pshare send <file> [--server ws://host:8000] [--resume <link>] [--ice <url>]...\n"
-               "  p2pshare get <link> [--out <dir>] [--exit-when-done] [--ice <url>]...\n\n"
+               "  p2pshare send <file> [--server ws://host:8000] [--resume <link>] [--neighbours N] [--ice <url>]...\n"
+               "  p2pshare get <link> [--out <dir>] [--exit-when-done] [--neighbours N] [--ice <url>]...\n\n"
                "  --server          signaling server (default ws://127.0.0.1:8000)\n"
                "  --resume <link>   sender restarted: share the same file in the same room again\n"
                "  --out <dir>       where to save the download (default: current directory)\n"
                "  --exit-when-done  quit after the download instead of seeding to others\n"
-               "  --ice <url>       extra STUN/TURN server, e.g. turn:user:pass@host:3478\n";
+               "  --ice <url>       extra STUN/TURN server, e.g. turn:user:pass@host:3478\n"
+               "  --neighbours N    direct links to keep (partial mesh, default 8)\n";
   return 1;
+}
+
+/** --neighbours N: keep N links; accept incoming ones up to N + N/2 (at least N + 2). */
+void setNeighbours(SwarmOptions& options, const char* text) {
+  const int n = std::max(1, std::min(64, std::atoi(text)));
+  options.targetNeighbours = static_cast<size_t>(n);
+  options.maxNeighbours = static_cast<size_t>(n + std::max(2, n / 2));
 }
 
 /** Run the swarm until Ctrl+C, a fatal error, or (optionally) completion. */
@@ -159,6 +170,7 @@ int send(int argc, char** argv) {
     const std::string arg = argv[i];
     if (arg == "--server" && i + 1 < argc) options.serverUrl = argv[++i];
     else if (arg == "--resume" && i + 1 < argc) resumeLink = argv[++i];
+    else if (arg == "--neighbours" && i + 1 < argc) setNeighbours(options, argv[++i]);
     else if (arg == "--ice" && i + 1 < argc) options.iceServers.push_back(argv[++i]);
     else return usage();
   }
@@ -219,6 +231,7 @@ int get(int argc, char** argv) {
     const std::string arg = argv[i];
     if (arg == "--out" && i + 1 < argc) options.outputDir = argv[++i];
     else if (arg == "--exit-when-done") exitWhenDone = true;
+    else if (arg == "--neighbours" && i + 1 < argc) setNeighbours(options, argv[++i]);
     else if (arg == "--ice" && i + 1 < argc) options.iceServers.push_back(argv[++i]);
     else return usage();
   }

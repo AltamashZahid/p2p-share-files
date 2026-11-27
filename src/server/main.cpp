@@ -6,8 +6,15 @@
 // data, file names or encryption keys; those travel over encrypted WebRTC data
 // channels between peers. All it knows are opaque room and peer ids.
 //
+// Built for large rooms (partial mesh, like a BitTorrent tracker):
+//   - joining returns a random sample of the room, not the whole room;
+//   - peers ask for more with get-peers when they need neighbours;
+//   - joins and leaves are only announced to a peer's past contacts (peers it
+//     exchanged signals with), never broadcast to the whole room.
+//
 // Messages are JSON text frames:
 //   client -> server  { type: "create-room" | "join-room", id, roomId, peerId, nonce }
+//                     { type: "get-peers", id }
 //                     { type: "signal", to, data }
 //   server -> client  { type: "response", id, ok, error?, hostPeerId, peers[] }
 //                     { type: "peer-joined", peerId, nonce } | { type: "peer-left", peerId }
@@ -18,18 +25,22 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <csignal>
 #include <cstdlib>
 #include <iostream>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <random>
 #include <set>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "core/link.hpp"
 
@@ -38,8 +49,12 @@ using Clock = std::chrono::steady_clock;
 
 namespace {
 
-// A room is a full mesh (every peer connects to every other), so keep it small.
-constexpr size_t kMaxPeersPerRoom = 8;
+// Peers form a partial mesh (each keeps ~8 neighbours), so rooms can be large.
+size_t maxPeersPerRoom = 5000;
+// Peer ids returned per join / get-peers request.
+constexpr size_t kPeerSampleSize = 20;
+// Contacts remembered per peer (for join/leave notifications).
+constexpr size_t kMaxContacts = 64;
 // Empty rooms survive this long so peers can reconnect and resume.
 constexpr auto kEmptyRoomTtl = std::chrono::minutes(30);
 
@@ -57,6 +72,7 @@ void log(const std::string& message) { std::cout << "[" << timestamp() << "] " <
 struct Room {
   std::string hostPeerId;
   std::map<std::string, std::shared_ptr<rtc::WebSocket>> peers;  // peerId -> socket
+  std::map<std::string, std::set<std::string>> contacts;         // peerId -> peers it signaled with
   std::optional<Clock::time_point> emptySince;
 };
 
@@ -114,6 +130,17 @@ class SignalingServer {
       response["type"] = "response";
       response["id"] = message.value("id", 0);
       sendJson(ws, response);
+    } else if (type == "get-peers") {
+      json response = {{"type", "response"}, {"id", message.value("id", 0)}, {"ok", false}};
+      const auto session = sessions_.find(ws.get());
+      if (session != sessions_.end()) {
+        const auto room = rooms_.find(session->second.roomId);
+        if (room != rooms_.end()) {
+          response["ok"] = true;
+          response["peers"] = samplePeers(room->second, session->second.peerId);
+        }
+      }
+      sendJson(ws, response);
     } else if (type == "signal") {
       relaySignal(ws, message);
     }
@@ -135,28 +162,53 @@ class SignalingServer {
         return {{"ok", false}, {"error", "Room already exists."}};
       }
       if (existing == rooms_.end()) {
-        existing = rooms_.emplace(roomId, Room{peerId, {}, std::nullopt}).first;
+        existing = rooms_.emplace(roomId, Room{peerId, {}, {}, std::nullopt}).first;
         log("room " + roomId + " created");
       }
     } else {
       if (existing == rooms_.end()) return {{"ok", false}, {"error", "Room not found or expired."}};
       Room& room = existing->second;
-      if (!room.peers.count(peerId) && room.peers.size() >= kMaxPeersPerRoom) {
-        return {{"ok", false}, {"error", "Room is full (max 8 peers)."}};
+      if (!room.peers.count(peerId) && room.peers.size() >= maxPeersPerRoom) {
+        return {{"ok", false}, {"error", "Room is full (max " + std::to_string(maxPeersPerRoom) + " peers)."}};
       }
     }
 
     Room& room = existing->second;
-    json peers = json::array();
-    for (const auto& [id, socket] : room.peers) {
-      if (id != peerId) peers.push_back(id);
-    }
+    const json peers = samplePeers(room, peerId);
     attach(ws, roomId, room, peerId, nonce);
     return {{"ok", true}, {"roomId", roomId}, {"hostPeerId", room.hostPeerId}, {"peers", peers}};
   }
 
+  /** A random sample of up to kPeerSampleSize online peers, excluding `self`. */
+  json samplePeers(const Room& room, const std::string& self) {
+    std::vector<std::string> ids;
+    ids.reserve(room.peers.size());
+    for (const auto& [id, socket] : room.peers) {
+      if (id != self) ids.push_back(id);
+    }
+    std::vector<std::string> sample;
+    std::sample(ids.begin(), ids.end(), std::back_inserter(sample), kPeerSampleSize, rng_);
+    return sample;
+  }
+
+  /** Send `message` to every online peer that `peerId` has exchanged signals with. */
+  static void notifyContacts(const Room& room, const std::string& peerId, const json& message) {
+    const auto contacts = room.contacts.find(peerId);
+    if (contacts == room.contacts.end()) return;
+    for (const auto& contact : contacts->second) {
+      const auto socket = room.peers.find(contact);
+      if (socket != room.peers.end()) sendJson(socket->second, message);
+    }
+  }
+
+  static void addContact(Room& room, const std::string& a, const std::string& b) {
+    auto& contacts = room.contacts[a];
+    contacts.insert(b);
+    if (contacts.size() > kMaxContacts) contacts.erase(contacts.begin());
+  }
+
   /**
-   * Put this socket in the room under `peerId` and tell the other peers.
+   * Put this socket in the room under `peerId` and tell its past contacts.
    * `nonce` identifies the process run, so peers can tell a restart (new
    * nonce) from a signaling reconnect of the same run (same nonce).
    */
@@ -168,9 +220,7 @@ class SignalingServer {
     room.peers[peerId] = ws;
     room.emptySince.reset();
     sessions_[ws.get()] = {roomId, peerId};
-    for (const auto& [id, socket] : room.peers) {
-      if (id != peerId) sendJson(socket, {{"type", "peer-joined"}, {"peerId", peerId}, {"nonce", nonce}});
-    }
+    notifyContacts(room, peerId, {{"type", "peer-joined"}, {"peerId", peerId}, {"nonce", nonce}});
     log("peer " + peerId.substr(0, 6) + " joined room " + roomId + " (" + std::to_string(room.peers.size()) +
         " online)");
   }
@@ -182,6 +232,8 @@ class SignalingServer {
     if (room == rooms_.end()) return;
     const auto target = room->second.peers.find(message.value("to", ""));
     if (target == room->second.peers.end()) return;
+    addContact(room->second, session->second.peerId, target->first);
+    addContact(room->second, target->first, session->second.peerId);
     sendJson(target->second,
              {{"type", "signal"}, {"from", session->second.peerId}, {"data", message.value("data", json())}});
   }
@@ -200,9 +252,7 @@ class SignalingServer {
     const auto peer = room->second.peers.find(info.peerId);
     if (peer != room->second.peers.end() && peer->second == ws) {
       room->second.peers.erase(peer);
-      for (const auto& [id, socket] : room->second.peers) {
-        sendJson(socket, {{"type", "peer-left"}, {"peerId", info.peerId}});
-      }
+      notifyContacts(room->second, info.peerId, {{"type", "peer-left"}, {"peerId", info.peerId}});
       log("peer " + info.peerId.substr(0, 6) + " left room " + info.roomId);
     }
     if (room->second.peers.empty() && !room->second.emptySince) room->second.emptySince = Clock::now();
@@ -212,11 +262,13 @@ class SignalingServer {
   std::map<std::string, Room> rooms_;
   std::map<rtc::WebSocket*, Session> sessions_;
   std::set<std::shared_ptr<rtc::WebSocket>> clients_;  // keeps sockets alive until closed
+  std::mt19937 rng_{std::random_device{}()};
 };
 
 void printUsage() {
-  std::cout << "Usage: p2pshare-signal [--port 8000] [--bind 0.0.0.0] [--cert cert.pem --key key.pem]\n"
+  std::cout << "Usage: p2pshare-signal [--port 8000] [--bind 0.0.0.0] [--max-peers 5000] [--cert cert.pem --key key.pem]\n"
                "  --port   port to listen on (default: $PORT or 8000)\n"
+               "  --max-peers  peers allowed per room (default 5000)\n"
                "  --bind   address to bind (default: all interfaces)\n"
                "  --cert / --key   PEM files to serve wss:// (TLS) instead of ws://\n";
 }
@@ -233,6 +285,8 @@ int main(int argc, char** argv) {
     const bool hasValue = i + 1 < argc;
     if (arg == "--port" && hasValue) {
       config.port = static_cast<uint16_t>(std::atoi(argv[++i]));
+    } else if (arg == "--max-peers" && hasValue) {
+      maxPeersPerRoom = static_cast<size_t>(std::max(1, std::atoi(argv[++i])));
     } else if (arg == "--bind" && hasValue) {
       config.bindAddress = argv[++i];
     } else if (arg == "--cert" && hasValue) {

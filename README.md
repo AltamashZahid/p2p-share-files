@@ -20,7 +20,7 @@ $ p2pshare get "p2pshare://192.168.1.20:8000/5d0a8f18#key=B4tj..."
 | **Signaling server** | `p2pshare-signal`, a C++ WebSocket server that introduces peers and relays SDP/ICE. It only sees opaque room and peer ids. |
 | **SHA-256 chunk verification** | The sender hashes every 128 KB chunk into a manifest. Each chunk is checked before it's written, whichever peer sent it; peers that send 3 corrupt chunks are blocked. |
 | **Zero-knowledge AES-256-GCM** | OpenSSL AES-256-GCM on every frame. The key lives only in the link's `#key=` fragment, and the CLI sends just the room id to the server. Chunk indices are bound as authenticated data. |
-| **Multi-peer mesh swarming** | Full mesh of up to 8 peers. Pull-based like BitTorrent: bitfields, `have` announcements, 16 pipelined requests per peer. A newcomer downloads from the sender and every other peer at once, and finished peers keep seeding. |
+| **Multi-peer mesh swarming** | **Partial mesh**, like BitTorrent: each peer keeps about 8 direct links to random peers, so links per peer stay constant however big the room is (rooms allow 5,000 peers). Pull-based: bitfields, `have` announcements, 16 pipelined requests per peer, **rarest-first** chunk selection and **end-game** mode, so the swarm keeps going even after the sender leaves. |
 | **Large files (>500 MB) without RAM limits** | Verified chunks are written at their offset in a pre-sized `.part` file, so memory stays flat. A 600 MB transfer peaked at **27 MB** RSS. |
 | **Churn recovery and auto-resume** | The verified-chunk bitfield is saved next to the download after flushing the `.part` file. Restarts resume from the last verified chunk, broken links retry with backoff, crashed peers are detected within seconds, peers survive signaling-server outages, and a restarted sender reclaims its room with `--resume`. |
 
@@ -33,7 +33,7 @@ $ p2pshare get "p2pshare://192.168.1.20:8000/5d0a8f18#key=B4tj..."
                  │   rooms, SDP/ICE relay  │      never keys or data
                  │                         │
                  └════ WebRTC data channels (DTLS/SCTP) ════┘
-                        AES-256-GCM frames, full mesh
+                     AES-256-GCM frames, partial mesh
                                    ║
                              p2pshare get (peer C)
 ```
@@ -49,7 +49,19 @@ $ p2pshare get "p2pshare://192.168.1.20:8000/5d0a8f18#key=B4tj..."
 
 Control messages are `hello` (peer id, run nonce, file id, bitfield), `meta`, `manifest` (chunk hashes), `bitfield`, `have` and `request`.
 
-**Reconnects.** The peer with the lower id always makes the offer, so offers never collide. A per-run nonce tells a restarted peer apart from one that merely reconnected to the signaling server, so healthy links aren't torn down.
+**Reconnects.** If two peers send each other offers at the same moment ("glare"), the lower id's offer wins and the other is dropped. A per-run nonce tells a restarted peer apart from one that merely reconnected to the signaling server, so healthy links aren't torn down.
+
+## Scaling: partial mesh + rarest-first
+
+A full mesh needs n(n−1)/2 connections, which doesn't scale. Instead the swarm works like BitTorrent:
+
+| Mechanism | How it works |
+| --- | --- |
+| **Random peer samples** | Joining returns a random sample of 20 peers, not the whole room; peers ask for more (`get-peers`) when they need neighbours. The server never broadcasts joins/leaves to the whole room, only to a peer's past contacts. |
+| **Constant links per peer** | Each peer keeps `--neighbours` links (default 8) and accepts incoming ones up to 1.5× that; beyond it, offers get a `busy` reply and the offerer picks someone else. |
+| **Link rotation** | A link where neither side has a chunk the other needs is dropped after 15 s, freeing the slot for a useful peer. Finished receivers stop looking for neighbours and just serve those who connect. |
+| **Rarest-first** | Each peer counts how many neighbours hold every chunk and requests the rarest first, with its own random order among equally rare chunks (`core/picker.hpp`). Different peers end up with different chunks, so the swarm finishes even if the sender leaves early. |
+| **End-game** | When every missing chunk is already requested, the last few (≤ 64) are requested from other peers too, so one slow peer can't hold up the finish. |
 
 ## Building
 
@@ -77,7 +89,7 @@ Output: `build/p2pshare`, `build/p2pshare-signal`, `build/p2pshare-tests`.
 
 ```bash
 # 1. Start the signaling server (any machine all peers can reach)
-p2pshare-signal --port 8000                      # add --cert/--key for wss://
+p2pshare-signal --port 8000                      # --max-peers N (default 5000); --cert/--key for wss://
 
 # 2. Share a file; prints the invite link
 p2pshare send ./video.mkv --server ws://192.168.1.20:8000
@@ -92,6 +104,7 @@ p2pshare get "p2pshare://192.168.1.20:8000/<room>#key=<key>" --out ~/Downloads
 | `send --resume <link>` | Sender restarted: same file, same room and key, so peers continue |
 | `get --out <dir>` | Download directory (default: current directory) |
 | `get --exit-when-done` | Quit after the download instead of seeding |
+| `--neighbours N` | Direct links to keep (default 8; accepts up to 1.5×) |
 | `--ice <url>` | Extra STUN/TURN server, e.g. `turn:user:pass@host:3478` |
 
 To resume an interrupted download, run the same `get` command again with the same `--out`.
@@ -99,21 +112,25 @@ To resume an interrupted download, run the same `get` command again with the sam
 ## Tests
 
 ```bash
-build/p2pshare-tests       # unit tests: FIPS 180-2 SHA-256 and NIST AES-256-GCM vectors,
+build/p2pshare-tests       # unit tests: FIPS 180-2 SHA-256 and NIST AES-256-GCM vectors, rarest-first,
                            # frames, bitfield, links, manifest, file-name sanitizing
 bash tests/e2e.sh          # end-to-end with real processes and real WebRTC
 ```
 
-`e2e.sh` results (200 MB file, Windows 11, localhost):
+`e2e.sh` results (200 MB file unless noted, Windows 11, localhost):
 
 ```text
-PASS  unit tests (45 checks, 0 failed)
+PASS  unit tests (57 checks, 0 failed)
 PASS  wrong key is rejected
-PASS  mesh: two peers byte-identical; third peer received from 2e9281 71.1 MB, sender 128.9 MB
-PASS  receiver crash at 645 chunks -> 'Resuming: 616 of 1601'
-PASS  sender crash at 658 chunks: receiver paused, then resumed (never below 658)
-PASS  signaling server killed at 23%: reached 47% without it, then finished
+PASS  mesh: two peers byte-identical; third peer received from sender 144.5 MB, 30e42f 55.5 MB
+PASS  receiver crash at 692 chunks -> 'Resuming: 669 of 1601'
+PASS  sender crash at 686 chunks: receiver paused, then resumed (never below 686)
+PASS  signaling server killed at 23%: reached 86% without it, then finished
+PASS  partial mesh: 12/12 receivers byte-identical in a 13-peer swarm; max links per peer 5 (limit 5); 24 received from other receivers
+PASS  rarest-first: sender killed after sending 186% of the file; 4/4 receivers still finished from each other
 ```
+
+The partial-mesh test runs 13 processes with `--neighbours 3` (accepting at most 5 links) on a 30 MB file. The rarest-first test kills the sender once it has uploaded about 1.5x a 100 MB file (the check runs every 0.1 s, so it fired at 186%): the four receivers had each fetched different chunks, so together they held the whole file and finished without it.
 
 Crashes are simulated with hard kills. Progress is saved every second, so a crash re-downloads at most about one second's worth of chunks.
 
@@ -132,7 +149,8 @@ p2pshare/
 │   ├── signaling.*     WebSocket client with reconnect/backoff
 │   ├── storage.*       source reader + positional-write .part file
 │   ├── resume.*        persisted resume state
-│   └── swarm.*         mesh, scheduling, verification, seeding, churn recovery
+│   ├── picker.hpp      rarest-first and end-game chunk selection
+│   └── swarm.*         partial mesh, scheduling, verification, seeding, churn recovery
 ├── src/server/main.cpp p2pshare-signal
 ├── src/cli/main.cpp    p2pshare send / get
 └── tests/              unit tests + end-to-end script
@@ -141,5 +159,5 @@ p2pshare/
 ## Limitations
 
 - The signaling server is needed to discover peers; established transfers continue without it.
-- Up to 8 peers per room (full mesh).
+- Large swarms were tested with 13 processes on one machine; rooms allow 5,000 peers, but behaviour at that scale is untested.
 - Peers behind strict NATs need a TURN server (`--ice turn:...`).
