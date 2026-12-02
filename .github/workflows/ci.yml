@@ -8,7 +8,7 @@ jobs:
   linux:
     name: Linux (GCC) - build, unit + end-to-end tests
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 50
     steps:
       - uses: actions/checkout@v4
 
@@ -26,7 +26,19 @@ jobs:
         run: ./build/p2pshare-tests
 
       - name: End-to-end tests (real processes, real WebRTC over localhost)
-        run: bash tests/e2e.sh "$RUNNER_TEMP/e2e" 50
+        # Smaller files than the local defaults: CI machines have few cores, and every
+        # transferring process keeps about one core busy.
+        env:
+          MESH_MB: 8
+          RARE_MB: 30
+        run: |
+          set -o pipefail
+          timeout 1800 bash tests/e2e.sh "$RUNNER_TEMP/e2e" 30 2>&1 | tee e2e.log || {
+            echo "::error title=e2e::suite failed or timed out; last output: $(tail -n 3 e2e.log | tr '\n' ' ')"
+            for f in $(ls -t "$RUNNER_TEMP"/e2e/*.log 2>/dev/null | head -n 3); do
+              echo "::error title=$(basename "$f")::$(tr '\r' '\n' < "$f" | grep -v '^ *$' | tail -n 4 | tr '\n' ' ' | cut -c1-900)"
+            done
+            exit 1; }
 
   windows:
     name: Windows (MSYS2 UCRT64) - build + unit tests

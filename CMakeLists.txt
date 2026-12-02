@@ -68,7 +68,8 @@ target_link_libraries(p2pcore PUBLIC
   Threads::Threads
 )
 if(WIN32)
-  target_link_libraries(p2pcore PUBLIC ws2_32 crypt32)
+  # bcrypt: static OpenSSL uses BCryptGenRandom for random numbers on Windows.
+  target_link_libraries(p2pcore PUBLIC ws2_32 crypt32 bcrypt)
 endif()
 if(MSVC)
   target_compile_options(p2pcore PRIVATE /W4)

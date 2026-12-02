@@ -5,13 +5,17 @@
 #   bash tests/e2e.sh [work dir] [file size in MB]
 #
 # Runs on Linux/macOS and in Git Bash on Windows. Needs ~4x the file size of
-# free disk space in the work dir (default: a temp dir).
+# free disk space in the work dir (default: a temp dir). The swarm tests use
+# their own sizes: MESH_MB (13-peer test, default 30) and RARE_MB (sender
+# leaves early, default 100); CI lowers them for its small machines.
 # ---------------------------------------------------------------------------
 set -u
 cd "$(dirname "$0")/.."
 BUILD="$PWD/build"
 WORK="${1:-$(mktemp -d)}"
 SIZE_MB="${2:-200}"
+MESH_MB="${MESH_MB:-30}"
+RARE_MB="${RARE_MB:-100}"
 PORT=8765
 SERVER="ws://127.0.0.1:$PORT"
 EXE=""; [ -f "$BUILD/p2pshare.exe" ] && EXE=".exe"
@@ -20,8 +24,13 @@ SIGNAL="$BUILD/p2pshare-signal$EXE"
 mkdir -p "$WORK" && cd "$WORK" || exit 1
 
 PASSED=0; FAILED=0
-pass() { echo "PASS  $1"; PASSED=$((PASSED + 1)); }
-fail() { echo "FAIL  $1"; FAILED=$((FAILED + 1)); }
+T0=$(date +%s)
+elapsed() { echo "at $(($(date +%s) - T0))s"; }  # time since the suite started
+# In GitHub Actions, results also become annotations (visible without logging in).
+note() { [ -n "${GITHUB_ACTIONS:-}" ] && echo "::$1 title=e2e::$2"; return 0; }
+pass() { local t; t=$(elapsed); echo "PASS  $1 [$t]"; note notice "PASS $1 [$t]"; PASSED=$((PASSED + 1)); }
+fail() { local t; t=$(elapsed); echo "FAIL  $1 [$t]"; note error "FAIL $1 [$t]"; FAILED=$((FAILED + 1)); }
+begin() { echo "...   $1"; note notice "start: $1"; }
 
 # Process helpers that work with Git Bash (Windows PIDs) and POSIX shells.
 pid_of() { if [ -r "/proc/$1/winpid" ]; then cat "/proc/$1/winpid"; else echo "$1"; fi; }
@@ -111,7 +120,8 @@ complete() { grep -q "Download complete" "$1" 2>/dev/null; }
 
 # 6. Partial mesh: 13 peers, each told to keep 3 links (accepting at most 5)
 fresh; rm -f sender.log; start_server mesh2
-head -c $((30 * 1024 * 1024 + 99)) /dev/urandom > test.bin; EXPECTED=$(sha256sum test.bin | cut -c1-64)
+begin "partial mesh ($MESH_MB MB, 13 peers)"
+head -c $((MESH_MB * 1024 * 1024 + 99)) /dev/urandom > test.bin; EXPECTED=$(sha256sum test.bin | cut -c1-64)
 start_sender --neighbours 3; wait_link
 GUESTS=""
 for n in $(seq 1 12); do
@@ -128,7 +138,8 @@ RELAYED=$(cat big*.log | tr '\r' '\n' | grep '^\[complete\]' | grep -c 'from [0-
 
 # 7. Rarest-first: the sender leaves after uploading 1.5x the file; the swarm must still finish
 fresh; rm -f sender.log; start_server rare
-head -c $((100 * 1024 * 1024 + 7)) /dev/urandom > test.bin; EXPECTED=$(sha256sum test.bin | cut -c1-64)
+begin "rarest-first ($RARE_MB MB, sender leaves early)"
+head -c $((RARE_MB * 1024 * 1024 + 7)) /dev/urandom > test.bin; EXPECTED=$(sha256sum test.bin | cut -c1-64)
 SIZE=$(stat -c %s test.bin)
 start_sender; wait_link
 GUESTS=""
