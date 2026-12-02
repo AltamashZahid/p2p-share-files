@@ -62,7 +62,9 @@ void SignalingClient::connect() {
         if (it == pending_.end()) return;
         auto callback = std::move(it->second);
         pending_.erase(it);
-        callback(message);
+        // Construct the optional explicitly: json converts implicitly to almost any
+        // type, which newer compilers find ambiguous.
+        callback(std::optional<json>(std::in_place, message));
       } else if (handlers_.onMessage) {
         handlers_.onMessage(message);
       }
