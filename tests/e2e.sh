@@ -46,7 +46,7 @@ start_get() { "$P2P" get "$LINK" --out "$1" --exit-when-done > "$1.log" 2>&1 & G
 wait_link() { for _ in $(seq 1 120); do LINK=$(grep -o 'p2pshare://[^ ]*' sender.log | head -1); [ -n "$LINK" ] && return 0; sleep 0.5; done; return 1; }
 chunks() { tr '\r' '\n' < "$1" | grep -oE '[0-9]+/[0-9]+ chunks' | tail -1 | cut -d/ -f1; }
 percent() { tr '\r' '\n' < "$1" | grep -oE '^\[[a-z]+\] [0-9]+' | tail -1 | grep -oE '[0-9]+$'; }
-wait_percent() { for _ in $(seq 1 480); do p=$(percent "$1"); [ -n "$p" ] && [ "$p" -ge "$2" ] && return 0; sleep 0.25; done; return 1; }
+wait_percent() { for _ in $(seq 1 1200); do p=$(percent "$1"); [ -n "$p" ] && [ "$p" -ge "$2" ] && return 0; sleep 0.1; done; return 1; }
 same_file() { [ -f "$1" ] && [ "$(sha256sum "$1" | cut -c1-64)" = "$EXPECTED" ]; }
 fresh() { stop_all; rm -rf out* ./*.log; }
 
@@ -85,7 +85,7 @@ fi
 fresh; start_server a; start_sender; wait_link
 start_get outA; wait_percent outA.log 40; BEFORE=$(chunks outA.log)
 kill_hard "$GET_PID"; sleep 1
-"$P2P" get "$LINK" --out outA --exit-when-done > outA2.log 2>&1
+timeout 300 "$P2P" get "$LINK" --out outA --exit-when-done > outA2.log 2>&1
 RESUMED=$(grep -o 'Resuming: [0-9]* of [0-9]*' outA2.log)
 same_file outA/test.bin && [ -n "$RESUMED" ] && pass "receiver crash at $BEFORE chunks -> '$RESUMED'" || fail "receiver resume"
 

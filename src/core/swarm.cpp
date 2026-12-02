@@ -783,6 +783,8 @@ void Swarm::prepareStorage() {
     completed_ = true;
     event("Already downloaded earlier: " + savedTo_->string() + " (seeding it to other peers)");
     onReady();
+    // Still report completion, so `get --exit-when-done` exits instead of seeding forever.
+    if (onComplete) onComplete(*savedTo_);
     return;
   }
 

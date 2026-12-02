@@ -33,7 +33,9 @@ jobs:
           RARE_MB: 30
         run: |
           set -o pipefail
-          timeout 1800 bash tests/e2e.sh "$RUNNER_TEMP/e2e" 30 2>&1 | tee e2e.log || {
+          # 150 MB for the crash/resume tests: on a fast Linux runner a smaller file can
+          # finish before the test gets to kill a process mid-transfer.
+          timeout 1800 bash tests/e2e.sh "$RUNNER_TEMP/e2e" 150 2>&1 | tee e2e.log || {
             echo "::error title=e2e::suite failed or timed out; last output: $(tail -n 3 e2e.log | tr '\n' ' ')"
             for f in $(ls -t "$RUNNER_TEMP"/e2e/*.log 2>/dev/null | head -n 3); do
               echo "::error title=$(basename "$f")::$(tr '\r' '\n' < "$f" | grep -v '^ *$' | tail -n 4 | tr '\n' ' ' | cut -c1-900)"
