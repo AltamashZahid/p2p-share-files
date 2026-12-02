@@ -144,6 +144,18 @@ void testLinks() {
   EXPECT(!parseShareLink("p2pshare://host/room1234"));       // no key
   EXPECT(!parseShareLink("http://host/room1234#key=abc"));  // wrong scheme
   EXPECT(!parseShareLink("p2pshare://host/../x#key=abc"));  // invalid room id
+
+  // id= pins the exact file (fileId = 32 hex characters).
+  const std::string fileId = "0123456789abcdef0123456789abcdef";
+  const ShareLink pinned{"ws://host:8000", "room1234", "k3y", fileId};
+  EXPECT(buildShareLink(pinned) == "p2pshare://host:8000/room1234#key=k3y&id=" + fileId);
+  auto withId = parseShareLink(buildShareLink(pinned));
+  EXPECT(withId && withId->keyString == "k3y" && withId->fileId == fileId);
+  auto reordered = parseShareLink("p2pshare://host:8000/room1234#id=" + fileId + "&key=k3y");
+  EXPECT(reordered && reordered->keyString == "k3y" && reordered->fileId == fileId);
+  EXPECT(parseShareLink("p2pshare://host:8000/room1234#key=k3y")->fileId.empty());  // older links still work
+  EXPECT(!parseShareLink("p2pshare://host:8000/room1234#key=k3y&id=xyz"));          // malformed id
+  EXPECT(!parseShareLink("p2pshare://host:8000/room1234#id=" + fileId));            // id without key
 }
 
 void testManifest() {

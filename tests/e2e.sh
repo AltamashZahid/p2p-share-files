@@ -52,6 +52,15 @@ EXPECTED=$(sha256sum test.bin | cut -c1-64)
 fresh; start_server mesh; start_sender; wait_link
 "$P2P" get "${LINK%%#key=*}#key=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" --out outBad > outBad.log 2>&1
 grep -q "wrong #key" outBad.log && [ ! -e "outBad/test.bin" ] && pass "wrong key is rejected" || fail "wrong key"
+# The link's id= pins the file: a file list that doesn't match it is ignored and nothing is written.
+WRONG_ID="${LINK%%&id=*}&id=00000000000000000000000000000000"
+"$P2P" get "$WRONG_ID" --out outWrongId > outWrongId.log 2>&1 & W=$(pid_of $!); PIDS="$PIDS $W"
+for _ in $(seq 1 60); do grep -q "doesn't match the file in the link" outWrongId.log && break; sleep 0.25; done
+sleep 1; kill_hard "$W"
+case "$LINK" in *"&id="*) HAS_ID=1 ;; *) HAS_ID=0 ;; esac
+grep -q "doesn't match the file in the link" outWrongId.log && [ "$HAS_ID" -eq 1 ] && [ ! -e outWrongId/test.bin ] &&
+  [ ! -e outWrongId/test.bin.part ] && pass "link id= pins the file: a mismatching file list is ignored, nothing written" ||
+  fail "file id pinning"
 start_get outB; PEER_B=$GET_PID
 wait_percent outB.log 25
 start_get outC; PEER_C=$GET_PID

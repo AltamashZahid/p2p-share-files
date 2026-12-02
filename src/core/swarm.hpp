@@ -65,6 +65,7 @@ struct SwarmOptions {
   std::optional<Manifest> manifest;
   // Guest only
   std::filesystem::path outputDir = ".";
+  std::string expectedFileId;  // from the link's id=: only this exact file is accepted
 };
 
 /** A guest's peer id for a room: reused from its resume state so a restarted
@@ -163,8 +164,9 @@ class Swarm {
   void onControl(const std::shared_ptr<Link>& link, Peer& peer, const nlohmann::json& message);
   void acceptBitfield(Peer& peer, const std::string& fileId, const std::string& have);
   void sendMetadata(const std::shared_ptr<Link>& link, Peer& peer);
-  void onMeta(const nlohmann::json& message);
-  void onManifestPart(const nlohmann::json& message);
+  void onMeta(const std::string& from, const nlohmann::json& message);
+  void onManifestPart(const std::string& from, const nlohmann::json& message);
+  void sendHello(const std::shared_ptr<Link>& link);
   void prepareStorage();
   void onReady();
 
@@ -210,6 +212,7 @@ class Swarm {
   std::optional<FileMeta> meta_;
   std::vector<std::string> hashes_;  // SHA-256 (hex) of every chunk
   uint32_t hashesReceived_ = 0;
+  std::string manifestFrom_;  // the peer whose file list we are assembling
   std::unique_ptr<ChunkSource> source_;  // where chunks are read from
   PartFile* part_ = nullptr;             // guest: same object as source_ while downloading
   std::optional<Bitfield> have_;         // chunks this peer has verified

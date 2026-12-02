@@ -524,13 +524,18 @@ void Swarm::onLinkOpen(const std::shared_ptr<Link>& link) {
   peer.uselessSince = {};
   peer.retries = 0;
   peer.retryAt = {};
+  sendHello(link);
+  event("Connected to peer " + link->remoteId.substr(0, 6));
+}
+
+/** First message on a link. Re-sent with fileId null to ask a peer for the file list again. */
+void Swarm::sendHello(const std::shared_ptr<Link>& link) {
   sendControl(link, {{"t", "hello"},
                      {"peerId", options_.peerId},
                      {"nonce", nonce_},
                      {"isHost", options_.role == Role::Host},
                      {"fileId", ready_ ? json(meta_->fileId) : json(nullptr)},
                      {"have", ready_ ? json(have_->toBase64()) : json(nullptr)}});
-  event("Connected to peer " + link->remoteId.substr(0, 6));
 }
 
 void Swarm::onPeerConnectionState(const std::string& remoteId, uint64_t linkId, rtc::PeerConnection::State state) {
@@ -643,9 +648,9 @@ void Swarm::onControl(const std::shared_ptr<Link>& link, Peer& peer, const json&
     if (ready_ && !peer.hasMeta) sendMetadata(link, peer);
     schedulePeer(peer, link);
   } else if (type == "meta") {
-    onMeta(message);
+    onMeta(peer.id, message);
   } else if (type == "manifest") {
-    onManifestPart(message);
+    onManifestPart(peer.id, message);
   } else if (type == "bitfield") {
     peer.hasMeta = true;
     acceptBitfield(peer, stringOrEmpty(message, "fileId"), stringOrEmpty(message, "have"));
@@ -711,18 +716,26 @@ void Swarm::sendMetadata(const std::shared_ptr<Link>& link, Peer& peer) {
   }
 }
 
-void Swarm::onMeta(const json& message) {
+void Swarm::onMeta(const std::string& from, const json& message) {
   if (meta_) return;  // another peer already told us
   auto meta = metaFromJson(message);
   if (!meta) return;
+  // The link's id= pins the exact file: a file list for anything else is ignored.
+  if (!options_.expectedFileId.empty() && meta->fileId != options_.expectedFileId) {
+    event("Ignoring a file list from peer " + from.substr(0, 6) + ": it doesn't match the file in the link");
+    return;
+  }
   meta_ = meta;
+  manifestFrom_ = from;
   hashes_.assign(meta_->totalChunks, std::string());
   hashesReceived_ = 0;
   event("Receiving file list for " + meta_->name);
 }
 
-void Swarm::onManifestPart(const json& message) {
-  if (!meta_ || ready_ || preparing_) return;
+void Swarm::onManifestPart(const std::string& from, const json& message) {
+  // Only the peer that sent the file list fills in its hashes, so one bad peer
+  // can't mix hashes into an honest peer's list.
+  if (!meta_ || ready_ || preparing_ || from != manifestFrom_) return;
   const uint64_t start = message.value("start", uint64_t{0});
   const json hashes = message.value("hashes", json::array());
   for (size_t offset = 0; offset < hashes.size(); ++offset) {
@@ -738,7 +751,20 @@ void Swarm::onManifestPart(const json& message) {
 
   preparing_ = true;
   if (computeFileId(hashes_) != meta_->fileId) {
-    fail("The file manifest failed verification.");
+    // The hashes don't add up to the fileId: that peer lied or is broken. Block
+    // it, forget its list and ask the other neighbours for theirs.
+    const std::string liar = manifestFrom_;
+    event("Peer " + liar.substr(0, 6) + " sent a file list that failed verification; blocked it");
+    meta_.reset();
+    hashes_.clear();
+    hashesReceived_ = 0;
+    manifestFrom_.clear();
+    preparing_ = false;
+    peerState(liar).state = "banned";
+    dropLink(liar);
+    for (const auto& [id, link] : links_) {
+      if (link->open) sendHello(link);  // fileId null: "please send me the file list"
+    }
     return;
   }
   prepareStorage();

@@ -15,8 +15,11 @@ if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
 
-# Self-contained executables: no MinGW / OpenSSL DLLs needed next to them.
-set(OPENSSL_USE_STATIC_LIBS ON)
+# On Windows (MinGW), build self-contained executables: no MinGW / OpenSSL DLLs
+# needed next to them. Elsewhere, link the system OpenSSL normally.
+if(MINGW)
+  set(OPENSSL_USE_STATIC_LIBS ON)
+endif()
 find_package(OpenSSL REQUIRED)
 find_package(nlohmann_json 3.11 REQUIRED)
 find_package(Threads REQUIRED)

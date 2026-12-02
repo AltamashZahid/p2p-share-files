@@ -36,10 +36,25 @@ std::optional<ShareLink> parseShareLink(std::string_view text) {
   link.roomId = std::string(rest.substr(slash + 1));
   if (!isValidId(link.roomId)) return std::nullopt;
 
-  if (fragment.rfind("key=", 0) != 0) return std::nullopt;
-  link.keyString = std::string(fragment.substr(4));
+  // Fragment parameters: key=<key>[&id=<fileId>], in any order; unknown ones are ignored.
+  while (!fragment.empty()) {
+    const size_t amp = fragment.find('&');
+    const std::string_view param = fragment.substr(0, amp);
+    if (param.rfind("key=", 0) == 0) link.keyString = std::string(param.substr(4));
+    else if (param.rfind("id=", 0) == 0) link.fileId = std::string(param.substr(3));
+    fragment = amp == std::string_view::npos ? std::string_view() : fragment.substr(amp + 1);
+  }
   if (link.keyString.empty()) return std::nullopt;
+  if (!link.fileId.empty() && !isValidFileId(link.fileId)) return std::nullopt;
   return link;
+}
+
+bool isValidFileId(std::string_view id) {
+  if (id.size() != 32) return false;
+  for (char c : id) {
+    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+  }
+  return true;
 }
 
 std::string buildShareLink(const ShareLink& link) {
@@ -52,7 +67,9 @@ std::string buildShareLink(const ShareLink& link) {
     server.remove_prefix(5);
   }
   while (!server.empty() && server.back() == '/') server.remove_suffix(1);
-  return scheme + std::string(server) + "/" + link.roomId + "#key=" + link.keyString;
+  std::string text = scheme + std::string(server) + "/" + link.roomId + "#key=" + link.keyString;
+  if (!link.fileId.empty()) text += "&id=" + link.fileId;
+  return text;
 }
 
 }  // namespace p2p

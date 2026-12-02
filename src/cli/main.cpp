@@ -194,6 +194,10 @@ int send(int argc, char** argv) {
       std::cerr << "Invalid link for --resume" << std::endl;
       return 1;
     }
+    if (!link->fileId.empty() && link->fileId != options.manifest->meta.fileId) {
+      std::cerr << "This isn't the file that link was made for (its content differs)." << std::endl;
+      return 1;
+    }
     options.serverUrl = link->serverUrl;
     options.roomId = link->roomId;
     options.key = Key::fromString(link->keyString);
@@ -204,7 +208,9 @@ int send(int argc, char** argv) {
   // Derived from the key, so a restarted sender reclaims its room with --resume.
   options.peerId = sha256Hex("host:" + options.key.toString()).substr(0, 16);
 
-  const std::string link = buildShareLink({options.serverUrl, options.roomId, options.key.toString()});
+  // id= pins the exact file, so receivers only accept this file's list of hashes.
+  const std::string link =
+      buildShareLink({options.serverUrl, options.roomId, options.key.toString(), options.manifest->meta.fileId});
   std::cout << "\nShare this link:\n\n  " << link << "\n\n"
             << "The part after #key= is the AES-256 decryption key. It never reaches the server.\n"
             << "Keep this running while peers download. Press Ctrl+C to stop.\n\n";
@@ -237,6 +243,7 @@ int get(int argc, char** argv) {
   }
   try {
     options.key = Key::fromString(link->keyString);
+    options.expectedFileId = link->fileId;
   } catch (const std::exception&) {
     std::cerr << "The link's #key is malformed." << std::endl;
     return 1;
@@ -246,6 +253,9 @@ int get(int argc, char** argv) {
 
   std::cout << "Joining room " << link->roomId << " via " << link->serverUrl << "\n"
             << "Saving to " << fs::absolute(options.outputDir).string() << "\n\n";
+  if (options.expectedFileId.empty()) {
+    std::cout << "Note: this link has no id= (older link), so the first file list a peer sends is trusted.\n\n";
+  }
   EventLoop loop;
   Swarm swarm(loop, options);
   return runSwarm(loop, swarm, Role::Guest, exitWhenDone);
