@@ -52,8 +52,13 @@ jobs:
 
       - name: Build
         run: |
-          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-          cmake --build build --parallel 4
+          # On failure, surface the compiler errors as annotations so they show on the run page.
+          set -o pipefail
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release 2>&1 | tee configure.log || {
+            tail -n 30 configure.log | sed 's/^/::error title=configure::/'; exit 1; }
+          cmake --build build --parallel 2 2>&1 | tee build.log || {
+            grep -E 'error|FAILED|undefined reference|No such file' build.log | head -n 25 | sed 's/^/::error title=build::/'
+            tail -n 15 build.log | sed 's/^/::error title=build-tail::/'; exit 1; }
 
       - name: Unit tests
         run: ./build/p2pshare-tests.exe
